@@ -120,11 +120,51 @@ test('mail-guarded addresses from a rendered DokuWiki page', () => {
     assert.deepEqual(textWithoutQuery, { 'data-type': 'emaillink', 'data-inner': 'a@example.com?subject=x', 'data-name': 'a@example.com' });
 });
 
-test('file links and Windows shares are pasted as text', () => {
-    assert.equal(paste('\\\\server\\share\\path', 'Docs'), false);
-    assert.equal(paste('file://server/share/path', 'x'), false);
-    assert.equal(paste('file://///server/share/doc', 'doc'), false);
+test('file shares become Windows share links', () => {
+    assert.deepEqual(paste('\\\\server\\share\\path', 'Docs'), {
+        'data-type': 'other',
+        'data-inner': '\\\\server\\share\\path',
+        'data-name': 'Docs',
+    });
+    assert.equal(paste('file://server/share/path%20x', 'x')['data-inner'], '\\\\server\\share\\path x');
+    // core's href for [[\\server\share\doc]], which the URL parser reads without a host
+    assert.equal(paste('file://///server/share/doc', 'doc')['data-inner'], '\\\\server\\share\\doc');
+    // core doesn't encode the share in its href, so `?` and `#` are part of the path
+    assert.equal(paste('file:////server/share/doc%20x?q#h', 'x')['data-inner'], '\\\\server\\share\\doc x?q#h');
+    assert.equal(paste('file://///srv/share/Report #3.docx', 'x')['data-inner'], '\\\\srv\\share\\Report #3.docx');
+    // Word and Outlook write shares with backslashes
+    assert.deepEqual(paste('file:///\\\\srv\\share\\a.docx', 'a.docx'), {
+        'data-type': 'other',
+        'data-inner': '\\\\srv\\share\\a.docx',
+        'data-name': 'a.docx',
+    });
+    // the URL parser ignores these characters, the raw href keeps them
+    assert.equal(paste('\u0001file://srv/share/x', 'x'), false);
+    assert.equal(paste('fi\tle://srv/share/x', 'x')['data-inner'], '\\\\srv\\share\\x');
+    assert.equal(paste('file://///server/share/doc', '\\\\server\\share\\doc')['data-name'], null);
+    assert.equal(paste('file://///server', 'x'), false);
+    assert.equal(paste('file://///server/a%7Cb', 'x'), false);
+    assert.equal(paste('file:///server/share', 'x'), false);
+    // Chrome copies core's share link with the resolved href; the title tells it from a local file
+    const share = title => ({ attrs: { title } });
+    assert.deepEqual(paste('file:///fileserver/Team%20Docs/plan.docx', 'the plan', share('\\\\fileserver\\Team Docs\\plan.docx')), {
+        'data-type': 'other',
+        'data-inner': '\\\\fileserver\\Team Docs\\plan.docx',
+        'data-name': 'the plan',
+    });
+    assert.equal(paste('file:///server/share/doc', '\\\\server\\share\\doc', share('\\\\server\\share\\doc'))['data-name'], null);
+    assert.equal(paste('file:///Users/me/doc', 'x', share('\\\\server\\share\\doc')), false);
+    assert.equal(paste('file:///server/share/doc', 'x', share('server/share/doc')), false);
+    assert.equal(paste('file:///server', 'x', share('\\\\server')), false);
+    assert.equal(paste('file://server/share/path%20x', 'file://server/share/path%20x')['data-name'], null);
+    assert.equal(paste('\\\\server\\share', '\\\\server\\share')['data-name'], null);
+    assert.equal(paste('\\\\server', 'x'), false);
+    assert.equal(paste('\\\\server\\a|b', 'x'), false);
+    assert.equal(paste('file://server/a%7Cb', 'x'), false);
     assert.equal(paste('file:///C:/x', 'x'), false);
+    assert.equal(paste('file://localhost/x', 'x'), false);
+    assert.equal(paste('file://LOCALHOST/x', 'x'), false);
+    assert.equal(paste('file://C:/x', 'x'), false);
 });
 
 test('a text equal to the target gives no name', () => {

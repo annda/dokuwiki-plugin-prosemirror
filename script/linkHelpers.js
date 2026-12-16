@@ -470,13 +470,28 @@ function unguardEmail(address) {
  * Percent-encode the characters that would end a URL target in `[[target|name]]`
  *
  * Core splits `[[…]]` at the first `|` and outputs the URL as it is, so `|`, `[` and `]` are
- * encoded.
+ * encoded. A Windows share can't be encoded, `getShareTarget()` rejects it instead.
  *
  * @param {string} text a part of the URL after the host
  * @return {string}
  */
 function encodeTargetSyntax(text) {
     return text.replace(/[|[\]]/g, encodeURIComponent);
+}
+
+/**
+ * Get the target of a Windows share link
+ *
+ * @param {string} inner the share, `\\server\…`
+ * @param {string[]} plain further texts that are the same as the target
+ * @return {PastedTarget|false} false if core wouldn't classify it as a share, or `|` or `]]`
+ *         would end the target
+ */
+function getShareTarget(inner, plain) {
+    if (!/^\\\\[^\\]+\\/.test(inner) || inner.includes('|') || inner.includes(']]')) {
+        return false;
+    }
+    return { type: 'other', inner, plain: [inner, ...plain] };
 }
 
 /**
@@ -503,6 +518,58 @@ function getEmailTarget(url, href) {
 }
 
 /**
+ * Split a `file:` href into its leading slashes and its decoded path
+ *
+ * Reads the raw href because the URL parsers disagree on file: URLs. Chrome turns core's
+ * file://///server/… into file:///server/… and keeps localhost as the host, Node doesn't.
+ * Office programs write shares as file:///\\server\…, so backslashes count as slashes, as in
+ * the URL parsers. Core doesn't encode the share in its href, so a `?` or `#` belongs to the
+ * path.
+ *
+ * @param {string} href the `href` as it was pasted
+ * @return {{slashes: number, path: string}|false} false if the href can't be read
+ */
+function splitFileHref(href) {
+    const match = href.replace(/[\t\n\r]/g, '').replace(/\\/g, '/').match(/^file:(\/*)(.*)$/i);
+    if (!match) {
+        // the URL parser also ignores leading control characters
+        return false;
+    }
+    const [, slashes, rest] = match;
+    try {
+        return { slashes: slashes.length, path: decodeURIComponent(rest) };
+    } catch (e) {
+        return false;
+    }
+}
+
+/**
+ * Get the Windows share target of a pasted `file:` link
+ *
+ * @param {URL} url the parsed `href`
+ * @param {string} href the `href` as it was pasted
+ * @param {string} title the link's `title`, empty if it has none
+ * @return {PastedTarget|false} false for a local file
+ */
+function getFileTarget(url, href, title) {
+    const file = splitFileHref(href);
+    if (!file) {
+        return false;
+    }
+    const inner = `\\\\${file.path.replace(/\//g, '\\')}`;
+    // Two slashes before a host other than localhost or a drive, or four or more slashes,
+    // name a server. With three, only Chrome's copy of core's share link is a share, and
+    // its title is the share.
+    const hasServer = file.slashes === 2
+        ? !/^(localhost|[a-z]:)(\/|$)/i.test(file.path)
+        : file.slashes >= 4;
+    if (!hasServer && inner !== title) {
+        return false;
+    }
+    return getShareTarget(inner, [href, url.href]);
+}
+
+/**
  * Get the target of a pasted external link
  *
  * @param {URL} url the parsed `href`
@@ -526,9 +593,14 @@ function getExternalTarget(url, href, schemes) {
  *
  * @param {string} href the trimmed `href`, not empty, not starting with `#`
  * @param {string[]} schemes the allowed schemes of external links
+ * @param {string} title the link's `title`, empty if it has none
  * @return {PastedTarget|false}
  */
-function getPastedLinkTarget(href, schemes) {
+function getPastedLinkTarget(href, schemes, title) {
+    if (href.startsWith('\\\\')) {
+        return getShareTarget(href, []);
+    }
+
     let url;
     try {
         url = new URL(href.startsWith('//') ? `https:${href}` : href);
@@ -537,10 +609,14 @@ function getPastedLinkTarget(href, schemes) {
         return false;
     }
 
-    if (url.protocol === 'mailto:') {
+    switch (url.protocol) {
+    case 'mailto:':
         return getEmailTarget(url, href);
+    case 'file:':
+        return getFileTarget(url, href, title);
+    default:
+        return getExternalTarget(url, href, schemes);
     }
-    return getExternalTarget(url, href, schemes);
 }
 
 /**
@@ -581,10 +657,10 @@ function getPastedLinkName(text, target) {
  * Read a link node's attributes from an `<a href>` copied from a web page, an email or an
  * office program
  *
- * Every target becomes an external or email link. Jump marks, relative URLs and disallowed
- * schemes (also `file:` and Windows shares) give false, so only the text is pasted. A link
- * without text, e.g. around an image or an icon, gets no name, so it shows its target. Only a
- * link around a DokuWiki image without text gives false, so the image is pasted instead.
+ * Every target becomes an external, email or Windows share link. Jump marks, relative URLs,
+ * local files and disallowed schemes give false, so only the text is pasted. A link without
+ * text, e.g. around an image or an icon, gets no name, so it shows its target. Only a link
+ * around a DokuWiki image without text gives false, so the image is pasted instead.
  *
  * @param {{getAttribute: function(string): (string|null), textContent: string,
  *         querySelector: function(string): (object|null)}} dom the pasted element
@@ -602,7 +678,7 @@ export function parsePastedLink(dom, schemes) {
     if (href === '' || href.startsWith('#')) {
         return false;
     }
-    const target = getPastedLinkTarget(href, schemes);
+    const target = getPastedLinkTarget(href, schemes, dom.getAttribute('title') || '');
     if (!target) {
         return false;
     }
